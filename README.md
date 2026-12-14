@@ -1,8 +1,8 @@
 # Quake WAD Tools
 
-FCWADTool is a Python toolkit for converting images to Quake-compatible WAD textures, extracting textures from WAD and BSP files, merging WAD archives, exporting Quake sprites, and editing texture archives in a Tkinter application.
+FCWADTool is a Python toolkit for converting images to Quake-compatible WAD textures, extracting textures from WAD and BSP files, merging WAD archives, exporting Quake sprites, preparing WAV sound effects with loop metadata, and editing texture archives in a Tkinter application.
 
-The command-line tool is `fcwadtool.py`. The graphical editor is `fcwadeditor.py`.
+The command-line tool is `fcwadtool.py`. The graphical editor is `fcwadeditor.py`. The WAV loop converter is `fcwavlooper.py`.
 
 ## Overview
 
@@ -11,6 +11,7 @@ This toolset can:
 - extract textures from WAD and BSP files to PNGs
 - merge multiple WAD inputs into a single output archive
 - export selected WAD textures and `+Nname` frame sequences as Quake `.spr` files
+- convert WAV files to mono 44.1 kHz PCM and embed Quake-compatible loop metadata
 - open and edit multiple WAD files and BSP-derived WAD tabs in a Tkinter editor
 - edit, reorder, resize, rename, reimport, sort, copy, paste, and delete textures
 - remove original Quake and mission-pack textures from user-made WADs
@@ -24,10 +25,14 @@ A command-line utility for converting images to/from WAD format and extracting t
 ### fcwadeditor.py - Graphical Editor
 A tabbed graphical application for viewing and editing WAD files, images, palettes, and BSP-derived texture collections.
 
+### fcwavlooper.py - WAV Loop Converter
+A command-line utility that converts WAV files to mono 44.1 kHz 16-bit PCM and embeds loop point metadata for modern Quake engines.
+
 ## Project Files
 
 - `fcwadtool.py`: command-line converter, extractor, merger, and sprite writer
 - `fcwadeditor.py`: Tkinter-based WAD and palette editor
+- `fcwavlooper.py`: WAV converter that downmixes to mono, resamples to 44100 Hz, and writes loop metadata
 - `palette_no_fb.tga`: default 224-color import palette with the fullbright range excluded
 - `palette_full.tga`: full 256-color Quake palette used for original/fullbright processing
 - `requirements.txt`: Python package dependencies
@@ -49,6 +54,13 @@ A tabbed graphical application for viewing and editing WAD files, images, palett
 - **Wildcard input support**: Process shell-expanded paths or patterns passed to `--input`
 - **Deduplicating WAD merge**: Keep the first texture for each case-insensitive 15-character name
 
+### WAV Loop Converter (fcwavlooper.py)
+- **Quake-ready PCM output**: Always writes mono, 44100 Hz, 16-bit uncompressed PCM
+- **Channel downmix**: Multi-channel input is mixed to mono
+- **Linear resampling**: Converts any input sample rate to 44100 Hz
+- **Loop metadata**: Embeds `cue `, `LIST`, and `smpl` chunks so modern engines loop the sample
+- **Trimming**: Output is truncated at the loop end so engines that ignore loop metadata still stop at the intended endpoint
+
 ### Graphical Editor (fcwadeditor.py)
 - **Tab-based interface**: Open and work with multiple WAD files and BSP-derived texture tabs simultaneously
 - **Visual texture browser**: View all textures in a WAD file with thumbnails
@@ -59,6 +71,7 @@ A tabbed graphical application for viewing and editing WAD files, images, palett
 - **Multi-select editing**: Shift-click ranges and Ctrl-click non-contiguous texture sets
 - **Reordering support**: Drag and drop thumbnails to reorder texture order in the WAD
 - **Import progress tab**: Non-blocking import status with per-file telemetry and progress bars
+- **File manager drag-and-drop import**: Drop supported image files directly onto an active WAD tab to import them
 - **Zoom and pan**: Use mouse wheel or Ctrl+/- to zoom, click and drag to pan
 - **Import/Export**: Import textures from other WAD files or export to different formats (WAD2/WAD3)
 - **Texture list export**: Export the current WAD's texture names, one per line, as a UTF-8 text file
@@ -78,7 +91,7 @@ A tabbed graphical application for viewing and editing WAD files, images, palett
 pip install -r requirements.txt
 ```
 
-The only package dependency is Pillow. Tkinter is a system Python module and is not installed by `requirements.txt`.
+Python package dependencies are Pillow and tkinterdnd2. Tkinter itself is a system Python module and is not installed by `requirements.txt`.
 
 For an isolated environment:
 
@@ -88,7 +101,7 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Run the editor and CLI from the project directory so the bundled palette files are found reliably.
+Run the tools from the project directory so the bundled palette files are found reliably.
 
 ## Usage
 
@@ -106,9 +119,10 @@ python3 fcwadeditor.py
 - **Open** (Ctrl+O): Load one or more `.wad` or `.bsp` files; opening a BSP creates a new unsaved WAD tab from its embedded textures
 - **Save** (Ctrl+S): Save the current WAD file in-place
 - **Save As**: Save the current WAD file with a new name
-- **Preferences**: Configure default import palette and dithering options
+- **Preferences**: Configure default import palette, custom color range, and dithering options
 - **Import from WAD**: Load textures from another WAD file into the current one
 - **Import Image(s)**: Import one or more image files as textures into the current WAD
+- **Drag-and-Drop Images**: Select a WAD tab, then drag image files from your file manager directly into the app window to import them
 - **Add Wad To Blacklist**: Write the current WAD's texture names to `blacklists/<wad-name>.txt`
 - **Export**: Export the current WAD file as WAD2 or WAD3
 - **Export Texture List**: Write the current WAD's texture names in their current order to a UTF-8 `.txt` file
@@ -148,6 +162,10 @@ python3 fcwadeditor.py
 - Toggle **Include fullbrights in this import** for custom palette mode
   - Unchecked (default): importer remaps away from fullbright indices `224-255`
   - Checked: importer keeps fullbright range available
+- Toggle **Use Custom Color Range** and enter a color range to restrict conversion to specific Quake palette colors
+  - Accepts comma-separated indices and/or inclusive ranges, e.g. `1,5,25,31,7`, `224 - 239`, or `1,5,25,31,7,224 - 239`
+  - Applies to every palette mode (original, no-fullbrights, and custom) and to import, reimport, and resize
+  - Output texture indices remain valid Quake palette indices; disallowed colors are remapped to the nearest allowed color
 
 #### Working with the Editor
 
@@ -163,8 +181,9 @@ python3 fcwadeditor.py
 8. **Copy/Paste**: Select a texture, press Ctrl+C to copy, switch to another WAD tab, press Ctrl+V to paste
 9. **Import textures**: Use File → Import from WAD to select textures from another file
 10. **Import image files**: Use File → Import Image(s) to convert and add new textures from PNG/JPG/BMP/TGA/TIFF files
-11. **Reorder textures**: Drag and drop thumbnails to change WAD texture order
-12. **Save changes**: Press Ctrl+S or use File → Save
+11. **Drag images from file manager**: Select a WAD tab, then drop PNG/JPG/BMP/TGA/TIFF files into the editor window
+12. **Reorder textures**: Drag and drop thumbnails to change WAD texture order
+13. **Save changes**: Press Ctrl+S or use File → Save
 
 Thumbnail view also supports Ctrl-click for non-contiguous selections, Shift-click for a range, Delete or Backspace for deletion, and right-click for a context menu containing the common texture actions. Resize applies to every selected texture.
 
@@ -273,8 +292,11 @@ When a WAD is extracted, QPIC entries and miptex entries that can be decoded are
   - `1`: Ordered
 - `--alphacolor`: Alpha replacement color (used with `--alpha 2`)
   - Format: `#RRGGBB` (default: `#000000`)
+- `--color-range`: Restrict conversion to specific Quake palette colors
+  - Comma-separated indices and/or inclusive ranges, e.g. `1,5,25,31,7`, `224-239`, or `1,5,25,31,7,224-239`
+  - Output indices remain valid Quake palette indices; disallowed colors are remapped to the nearest allowed color
 
-The CLI always uses the default no-fullbright processing palette. Custom `.lmp` import palettes are configured in the graphical editor; there is no CLI option for selecting a custom import palette.
+The CLI always uses the default no-fullbright processing palette. Custom `.lmp` import palettes are configured in the graphical editor; there is no CLI option for selecting a custom import palette. The `--color-range` option works with the default palette.
 
 ### Examples
 
@@ -313,6 +335,23 @@ Extract every WAD in a folder into separate directories:
 python3 fcwadtool.py -i /path/to/wads/*.wad
 ```
 
+### WAV Loop Converter (fcwavlooper.py)
+
+Convert a WAV file and set the loop points by sample offset:
+```bash
+python3 fcwavlooper.py input.wav start_sample end_sample output.wav
+```
+
+Start and end sample positions refer to the input file's timeline and are inclusive. If `end_sample` is omitted, the loop runs to the last input sample. If both loop arguments are omitted, the output loops from the start to the end of the file:
+```bash
+python3 fcwavlooper.py ambience.wav
+python3 fcwavlooper.py ambience.wav --start 44100 -o ambience_looped.wav
+```
+
+Positional arguments also accept just an output path, or a start sample plus an output path. The equivalent flags `--start`, `--end`, and `-o/--output` are available. When no output path is given, the tool writes `<input-stem>_looped.wav`.
+
+The converter always produces mono 44.1 kHz 16-bit PCM, mixes all input channels to mono, and linearly resamples from the source rate. Loop metadata is written as `cue `, `LIST`, and `smpl` chunks for modern Quake engines, and the output is trimmed at the loop end so engines that ignore the metadata still stop at the intended point. Only uncompressed PCM WAV input is supported.
+
 ## Palette and Image Conversion
 
 ### Processing palettes
@@ -328,6 +367,16 @@ The editor exposes three import palette modes in `File -> Preferences...`:
 - **Custom Palette (.lmp / Palette Editor)**: a raw 768-byte RGB palette edited or loaded by the user
 
 Custom palette imports also exclude indices `224` through `255` unless **Include fullbrights in this import** is enabled.
+
+### Custom color range
+
+The **Use Custom Color Range** preference (and the CLI `--color-range` option) restricts conversion to a subset of the Quake palette. The value is a comma-separated list of individual indices and/or inclusive ranges:
+
+- `1,5,25,31,7` uses only those specific palette indices
+- `224 - 239` uses the lava/fullbright color range
+- `1,5,25,31,7,224 - 239` combines specific indices with ranges
+
+The restriction applies on top of the selected palette mode. Output texture indices remain valid Quake palette indices (allowed colors keep their original index); any color that would otherwise map outside the allowed set is remapped to the nearest allowed color.
 
 ### Dithering modes
 
@@ -390,7 +439,7 @@ The output should be checked in the target editor or engine, especially when mov
 - WAD readers validate dimensions up to 4096 x 4096 and skip malformed entries with warnings; BSP extraction reports incomplete or missing mip data but does not apply the same dimension limit.
 - Multiple-WAD merge compares names case-insensitively after truncating them to 15 characters. The first occurrence wins; exact duplicates and conflicting data are reported separately.
 - `Edit -> Remove Blacklisted Textures` scans every readable `*.txt` file under `blacklists/`. Use `blacklists/blacklist.txt` for manually entered names; if the directory is not present or a list cannot be read, the command reports an error instead of deleting anything.
-- The editor's `options.cfg` stores import preferences, the last file-dialog folder, the last ten edited paths, and the in-memory custom palette. It is local user state and is ignored by git.
+- The editor's `options.cfg` stores import preferences, the custom color range, the last file-dialog folder, the last ten edited paths, and the in-memory custom palette. It is local user state and is ignored by git.
 
 ### Palette editor
 
@@ -429,6 +478,10 @@ pip install Pillow
 - Try different dithering modes (`--dithering 0` through `--dithering 4`)
 - For images with transparency, experiment with alpha modes
 
+**The WAV converter rejects the input**
+- Only uncompressed PCM WAV files are supported; re-encode compressed or floating-point input first
+- Loop positions are input sample offsets, so make sure `end` is not less than `start`
+
 ## License
 
 This tool is provided as-is for use with Quake and compatible games.
@@ -444,7 +497,7 @@ This tool is provided as-is for use with Quake and compatible games.
 Run these quick checks from the project directory before committing changes:
 
 ```bash
-python3 -m py_compile fcwadtool.py fcwadeditor.py
+python3 -m py_compile fcwadtool.py fcwadeditor.py fcwavlooper.py
 python3 fcwadtool.py --help
 git diff --check
 ```

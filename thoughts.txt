@@ -734,14 +734,26 @@ Ok, I ran your test, here is the telemetry:
 [fcwad-perf 21:34:04] event=image_view.update duration_ms=2.51 reason=wheel_zoom texture=conc_c01_gry1 zoom=0.62 tile_columns=3 tile_rows=3 tiles=9 rebuilt_items=False image_prepare_ms=0.97 canvas_update_ms=1.17
 [fcwad-perf 21:34:04] event=image_view.update duration_ms=1.43 reason=wheel_zoom texture=conc_c01_gry1 zoom=0.42 tile_columns=3 tile_rows=3 tiles=9 rebuilt_items=False image_prepare_ms=0.64 canvas_update_ms=0.72
 
+==========
 
+Great work yesterday. I'm building a new wad today and have noticed that a great way to make wads would be to be able to setup the app window on half of your screen with a file manager on the other half and then select a wad tab and simply click and drag an image file from the file manager side directly into our app. Can you implement that?
 
+==========
 
+Hi Copilot, I would like to implement a feature so that we can use a specific range of colors from the quake palette. Let's make that a part of of the preferences panel, let's make a new section under the palette drop-down:
 
+let's add a label: Use Custom Color Range 
+and let's add a textbox which would accept a range of colors in the palette expressed as either specific color indexes, or ranges, for example:
 
+1,5,25,31,7 would use only those specific color indexes from the Quake palette.
+224 - 239 would use the lava color range.
+1,5,25,31,7,224 - 239 would use the specific colors in the comma-separated list PLUS any ranges specified.
 
+Can you implement this?
 
+==========
 
+Hi Copilot, I have a question about the scaling of liquid textures, I made a 1024x1024 liquid texture and it seems to be displayed much smaller in-game than in trenchbroom, don't change anything yet, but can you investigate why that might be?
 
 
 

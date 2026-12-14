@@ -8,6 +8,7 @@ import argparse
 import sys
 import os
 import glob
+import re
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -299,14 +300,118 @@ if QUAKE_NO_FULLBRIGHT_COLOR_COUNT < 256:
 # Backward-compatible alias for existing processing call sites.
 QUAKE_PROCESS_INDEX_REMAP_TABLE = QUAKE_NO_FULLBRIGHT_INDEX_REMAP_TABLE
 
+# Matches a single palette index (e.g. "7") or an inclusive range (e.g. "224-239").
+CUSTOM_COLOR_RANGE_TOKEN_PATTERN = re.compile(r'^(\d+)(?:\s*-\s*(\d+))?$')
+
+
+def parse_custom_color_range(spec: Optional[str]) -> Optional[List[int]]:
+    """Parse a custom color range spec into a sorted list of palette indices.
+
+    Accepts a comma-separated list of individual indices and/or inclusive
+    ranges, for example ``"1,5,25,31,7"`` or ``"224 - 239"`` or a mix such as
+    ``"1,5,25,31,7,224 - 239"``. Returns ``None`` when the spec is empty or
+    contains no valid tokens, otherwise a sorted list of unique indices in the
+    ``0..255`` range.
+    """
+    if spec is None:
+        return None
+
+    if isinstance(spec, (list, tuple, set)):
+        tokens = [str(item) for item in spec]
+    else:
+        tokens = str(spec).split(',')
+
+    indices = set()
+    for token in tokens:
+        normalized = token.strip()
+        if not normalized:
+            continue
+
+        match = CUSTOM_COLOR_RANGE_TOKEN_PATTERN.match(normalized)
+        if not match:
+            continue
+
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) is not None else start
+        if start > end:
+            start, end = end, start
+
+        for index in range(start, end + 1):
+            if 0 <= index <= 255:
+                indices.add(index)
+
+    if not indices:
+        return None
+
+    return sorted(indices)
+
+
+def build_restricted_palette(
+    base_palette: List[int],
+    allowed_indices: Optional[List[int]],
+) -> Tuple[List[int], int, Optional[bytes]]:
+    """Build a palette restricted to a set of allowed indices.
+
+    Returns ``(palette_values, color_count, index_remap_table)``. The returned
+    palette keeps every allowed color at its **original** palette index (so the
+    resulting texture indices remain valid Quake palette indices). Disallowed
+    entries are filled with the nearest allowed color, and
+    ``index_remap_table`` maps any disallowed index to that nearest allowed
+    index. When ``allowed_indices`` is empty/None the base palette is returned
+    unchanged with no remap table.
+    """
+    base_size = min(256, len(base_palette) // 3)
+    if not allowed_indices:
+        return list(base_palette[:768]), base_size, None
+
+    allowed = sorted({int(index) for index in allowed_indices if 0 <= int(index) < base_size})
+    if not allowed:
+        return list(base_palette[:768]), base_size, None
+
+    allowed_colors = [
+        (index, base_palette[index * 3], base_palette[index * 3 + 1], base_palette[index * 3 + 2])
+        for index in allowed
+    ]
+
+    restricted_values = list(base_palette[:768])
+    remap = list(range(256))
+
+    for index in range(256):
+        if index in allowed:
+            continue
+
+        r = base_palette[index * 3]
+        g = base_palette[index * 3 + 1]
+        b = base_palette[index * 3 + 2]
+
+        best_index, best_r, best_g, best_b = allowed_colors[0]
+        best_distance = None
+        for candidate_index, cr, cg, cb in allowed_colors:
+            distance = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+            if best_distance is None or distance < best_distance:
+                best_distance = distance
+                best_index, best_r, best_g, best_b = candidate_index, cr, cg, cb
+
+        remap[index] = best_index
+        restricted_values[index * 3: index * 3 + 3] = [best_r, best_g, best_b]
+
+    return restricted_values, 256, bytes(remap)
+
 
 def resolve_process_palette(
     palette_mode: Optional[str],
     custom_palette: Optional[List[int]] = None,
     include_fullbrights: bool = False,
+    custom_color_range: Optional[str] = None,
 ) -> Tuple[str, List[int], int, Image.Image, Optional[bytes]]:
-    """Resolve palette resources based on palette mode."""
+    """Resolve palette resources based on palette mode.
+
+    When ``custom_color_range`` is provided (a comma-separated list of palette
+    indices and/or inclusive ranges), the resolved palette is restricted to
+    only those colors regardless of the selected palette mode.
+    """
     normalized_mode = (palette_mode or '').strip().lower()
+    allowed_indices = parse_custom_color_range(custom_color_range)
 
     if normalized_mode == PALETTE_MODE_CUSTOM:
         if custom_palette and len(custom_palette) >= 3:
@@ -334,6 +439,17 @@ def resolve_process_palette(
                     allowed_color_count,
                 )
 
+            if allowed_indices:
+                (
+                    normalized_custom_palette,
+                    allowed_color_count,
+                    custom_index_remap_table,
+                ) = build_restricted_palette(normalized_custom_palette, allowed_indices)
+                custom_palette_image, _ = _resolve_palette_quantization_resources(
+                    normalized_custom_palette,
+                    max_colors=allowed_color_count,
+                )
+
             return (
                 PALETTE_MODE_CUSTOM,
                 normalized_custom_palette,
@@ -346,21 +462,42 @@ def resolve_process_palette(
         normalized_mode = PALETTE_MODE_NO_FULLBRIGHTS
 
     if normalized_mode in {'full', 'original', 'quake', 'fullbright', 'fullbrights'}:
+        base_palette = QUAKE_FULL_PALETTE
+        base_color_count = QUAKE_FULL_COLOR_COUNT
+        base_palette_image = QUAKE_FULL_PALETTE_IMAGE
+        base_index_remap_table = QUAKE_FULL_INDEX_REMAP_TABLE
+        resolved_mode = PALETTE_MODE_ORIGINAL
+    else:
+        # Default to no-fullbright processing to avoid accidental fullbright pixels.
+        base_palette = QUAKE_NO_FULLBRIGHT_PALETTE
+        base_color_count = QUAKE_NO_FULLBRIGHT_COLOR_COUNT
+        base_palette_image = QUAKE_NO_FULLBRIGHT_PALETTE_IMAGE
+        base_index_remap_table = QUAKE_NO_FULLBRIGHT_INDEX_REMAP_TABLE
+        resolved_mode = PALETTE_MODE_NO_FULLBRIGHTS
+
+    if allowed_indices:
+        restricted_palette, restricted_color_count, restricted_remap = build_restricted_palette(
+            base_palette,
+            allowed_indices,
+        )
+        restricted_palette_image, _ = _resolve_palette_quantization_resources(
+            restricted_palette,
+            max_colors=restricted_color_count,
+        )
         return (
-            PALETTE_MODE_ORIGINAL,
-            QUAKE_FULL_PALETTE,
-            QUAKE_FULL_COLOR_COUNT,
-            QUAKE_FULL_PALETTE_IMAGE,
-            QUAKE_FULL_INDEX_REMAP_TABLE,
+            resolved_mode,
+            restricted_palette,
+            restricted_color_count,
+            restricted_palette_image,
+            restricted_remap,
         )
 
-    # Default to no-fullbright processing to avoid accidental fullbright pixels.
     return (
-        PALETTE_MODE_NO_FULLBRIGHTS,
-        QUAKE_NO_FULLBRIGHT_PALETTE,
-        QUAKE_NO_FULLBRIGHT_COLOR_COUNT,
-        QUAKE_NO_FULLBRIGHT_PALETTE_IMAGE,
-        QUAKE_NO_FULLBRIGHT_INDEX_REMAP_TABLE,
+        resolved_mode,
+        base_palette,
+        base_color_count,
+        base_palette_image,
+        base_index_remap_table,
     )
 
 
@@ -817,7 +954,8 @@ def process_image(image_path: str, dithering: int, alpha_mode: int,
                  telemetry: Optional[dict] = None,
                  palette_mode: Optional[str] = PALETTE_MODE_NO_FULLBRIGHTS,
                  custom_palette: Optional[List[int]] = None,
-                 include_fullbrights: bool = False) -> Tuple[str, int, int, bytes]:
+                 include_fullbrights: bool = False,
+                 custom_color_range: Optional[str] = None) -> Tuple[str, int, int, bytes]:
     """Process a single image file"""
     texture_name = Path(image_path).stem
     timings = {
@@ -850,6 +988,7 @@ def process_image(image_path: str, dithering: int, alpha_mode: int,
             palette_mode,
             custom_palette=custom_palette,
             include_fullbrights=include_fullbrights,
+            custom_color_range=custom_color_range,
         )
         dithering_index = resolve_dithering_index(dithering)
         transparent_index_mask: Optional[Image.Image] = None
@@ -946,6 +1085,7 @@ def process_image(image_path: str, dithering: int, alpha_mode: int,
                 'alpha_mode': alpha_mode,
                 'palette_mode': resolved_palette_mode,
                 'include_fullbrights': bool(include_fullbrights),
+                'custom_color_range': custom_color_range or '',
                 'has_transparency': has_transparency,
                 'transparent_pixel_count': transparent_pixel_count,
                 'requires_transparent_name_prefix': requires_transparent_name_prefix,
@@ -1447,6 +1587,7 @@ def process_single_input(input_value: str, args: argparse.Namespace,
                 args.alphadither,
                 alpha_color,
                 telemetry=telemetry,
+                custom_color_range=args.color_range,
             )
             if telemetry.get('has_transparency'):
                 transparent_pixel_count = int(telemetry.get('transparent_pixel_count', 0) or 0)
@@ -1496,6 +1637,8 @@ def main():
                        help='Alpha dithering (for --alpha 1): 0=Floyd-Steinberg (default), 1=Ordered')
     parser.add_argument('--alphacolor', default='#000000',
                        help='Alpha replacement color (for --alpha 2): hex format #RRGGBB (default: #000000)')
+    parser.add_argument('--color-range', default='',
+                       help='Restrict conversion to specific Quake palette colors. Comma-separated indices and/or inclusive ranges, e.g. "1,5,25,31,7" or "224-239" or "1,5,25,31,7,224-239".')
     parser.add_argument('--type', type=int, choices=[2, 3], default=2,
                        help='WAD format type: 2=WAD2/Quake (default), 3=WAD3/Half-Life')
     

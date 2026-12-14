@@ -16,10 +16,17 @@ import threading
 import queue
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 from typing import Any, List, Tuple, Optional, Dict
 from tkinter import *
 from tkinter import ttk, filedialog, messagebox, simpledialog, colorchooser
 from PIL import Image, ImageTk, ImageDraw, ImageFont
+
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except Exception:
+    TkinterDnD = None
+    DND_FILES = 'DND_Files'
 
 # Import WAD handling functions from fcwadtool
 import fcwadtool
@@ -29,6 +36,16 @@ BLACKLIST_DIRECTORY = Path(__file__).resolve().parent / 'blacklists'
 BLACKLIST_PATH = BLACKLIST_DIRECTORY / 'blacklist.txt'
 UTILITY_TEXTURE_NAMES = frozenset({'skip', 'clip', 'trigger', 'sky'})
 UTILITY_TEXTURE_PREFIXES = ('sky',)
+SUPPORTED_IMPORT_IMAGE_EXTENSIONS = frozenset({'.png', '.jpg', '.jpeg', '.bmp', '.tga', '.tif', '.tiff'})
+SUPPORTED_IMPORT_IMAGE_FILETYPES = [
+    ('Image Files', '*.png *.jpg *.jpeg *.bmp *.tga *.tif *.tiff'),
+    ('PNG Files', '*.png'),
+    ('JPEG Files', '*.jpg *.jpeg'),
+    ('BMP Files', '*.bmp'),
+    ('TGA Files', '*.tga'),
+    ('TIFF Files', '*.tif *.tiff'),
+    ('All Files', '*.*'),
+]
 
 PALETTE_OPTION_ITEMS = [
     ('Use Original Quake palette', fcwadtool.PALETTE_MODE_ORIGINAL),
@@ -69,6 +86,8 @@ DEFAULT_EDITOR_OPTIONS = {
     'custom_palette_file': '',
     'custom_palette_include_fullbrights': False,
     'custom_palette_data': [],
+    'use_custom_color_range': False,
+    'custom_color_range': '',
     'last_folder': '',
     'recent_files': [],
 }
@@ -1858,6 +1877,9 @@ class WADEditor:
         self.notebook.bind('<Button-3>', self.on_tab_right_click)
         # Bind middle-click on tabs for quick close
         self.notebook.bind('<Button-2>', self.on_tab_middle_click)
+
+        # Enable dragging files from the OS file manager into the active WAD tab.
+        self._setup_file_drop_support()
         
         # Handle window close
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -1955,6 +1977,381 @@ class WADEditor:
         self.root.bind('<Control-minus>', lambda e: self.view_zoom_out())
         self.root.bind('<Control-KP_Subtract>', lambda e: self.view_zoom_out())  # Numpad -
 
+    def _setup_file_drop_support(self):
+        """Enable external file-manager drag-and-drop when TkDnD is available."""
+        if TkinterDnD is None:
+            print('Info: File drag-and-drop unavailable (install tkinterdnd2).', flush=True)
+            return
+
+        if not hasattr(self.root, 'drop_target_register') or not hasattr(self.root, 'dnd_bind'):
+            print('Info: File drag-and-drop unavailable in this Tk build.', flush=True)
+            return
+
+        try:
+            self.root.drop_target_register(DND_FILES)
+            self.root.dnd_bind('<<Drop>>', self.on_external_file_drop)
+            print('Info: File drag-and-drop enabled (drop images onto an active WAD tab).', flush=True)
+        except Exception as e:
+            print(f'Warning: Failed to enable file drag-and-drop: {e}', flush=True)
+
+    def _get_active_wad_tab_id(self, show_message: bool = True) -> Optional[str]:
+        """Return the current WAD tab id, optionally showing guidance when unavailable."""
+        current_tab = self.notebook.select()
+        if not current_tab:
+            if show_message:
+                messagebox.showinfo('Info', 'Please open a WAD file first')
+            return None
+
+        tab_id = str(current_tab)
+        if tab_id not in self.wad_files:
+            if show_message:
+                messagebox.showinfo('Info', 'Please select a WAD file tab')
+            return None
+
+        return tab_id
+
+    def _parse_dropped_paths(self, drop_data: str) -> List[str]:
+        """Parse TkDnD payload into filesystem paths."""
+        if not drop_data:
+            return []
+
+        raw_items = []
+        try:
+            raw_items = list(self.root.tk.splitlist(drop_data))
+        except Exception:
+            split_lines = [part.strip() for part in drop_data.replace('\r', '\n').split('\n') if part.strip()]
+            raw_items = split_lines if split_lines else drop_data.split()
+
+        parsed_paths = []
+        for raw_item in raw_items:
+            candidate = str(raw_item).strip().replace('\x00', '')
+            if not candidate:
+                continue
+
+            if candidate.startswith('{') and candidate.endswith('}'):
+                candidate = candidate[1:-1]
+
+            if candidate.lower().startswith('file://'):
+                parsed_uri = urlparse(candidate)
+                candidate = unquote(parsed_uri.path or '')
+                if parsed_uri.netloc and parsed_uri.netloc not in {'', 'localhost'}:
+                    candidate = f"//{parsed_uri.netloc}{candidate}"
+
+            if sys.platform.startswith('win') and re.match(r'^/[A-Za-z]:', candidate):
+                candidate = candidate[1:]
+
+            if candidate:
+                parsed_paths.append(candidate)
+
+        return parsed_paths
+
+    def _filter_import_image_paths(self, candidate_paths: List[str]) -> Tuple[List[str], List[str]]:
+        """Keep only existing, supported image files and report ignored paths."""
+        importable_paths = []
+        ignored_paths = []
+        seen = set()
+
+        for raw_path in candidate_paths:
+            if not raw_path:
+                continue
+
+            expanded = os.path.expanduser(str(raw_path).strip())
+            candidate_path = Path(expanded)
+
+            if not candidate_path.is_file():
+                ignored_paths.append(str(candidate_path))
+                continue
+
+            if candidate_path.suffix.lower() not in SUPPORTED_IMPORT_IMAGE_EXTENSIONS:
+                ignored_paths.append(str(candidate_path))
+                continue
+
+            try:
+                normalized = str(candidate_path.resolve())
+            except Exception:
+                normalized = str(candidate_path)
+
+            if normalized in seen:
+                continue
+
+            seen.add(normalized)
+            importable_paths.append(normalized)
+
+        return importable_paths, ignored_paths
+
+    def _start_image_import(self, tab_id: str, filepaths: List[str], source_label: str, ignored_paths: List[str]):
+        """Run async image import and show progress in a dedicated tab."""
+        if tab_id not in self.wad_files or not filepaths:
+            return
+
+        palette_mode, custom_palette, include_fullbrights, custom_color_range = self.get_import_palette_settings()
+        dithering_mode = self.get_import_dithering_mode()
+        self.update_last_folder(filepaths[0])
+
+        # Create progress tab
+        progress_tab = ImportProgressTab(self.notebook, self, tab_id)
+        self.notebook.add(progress_tab, text='Import Progress')
+        self.notebook.select(progress_tab)
+        progress_tab.log(f'Source: {source_label}')
+        progress_tab.log(
+            f'Palette: {self._palette_mode_runtime_label(palette_mode, include_fullbrights, custom_color_range)}'
+        )
+        if palette_mode == fcwadtool.PALETTE_MODE_CUSTOM:
+            palette_file = self.get_custom_palette_file().strip()
+            if palette_file:
+                progress_tab.log(f'Custom palette source: {palette_file}')
+        progress_tab.log(f'Dithering: {self._dithering_mode_label(dithering_mode)}')
+        if ignored_paths:
+            progress_tab.log(f'Ignored {len(ignored_paths)} unsupported or missing item(s).')
+        progress_tab.log('')
+
+        # Start import in background thread
+        def import_worker():
+            """Worker thread for importing images"""
+            wad = self.wad_files[tab_id]
+            total_bytes = sum(os.path.getsize(fp) for fp in filepaths)
+            bytes_processed = 0
+            imported_count = 0
+            failed_count = 0
+            import_start = time.perf_counter()
+
+            timing_keys = (
+                'open_seconds',
+                'decode_seconds',
+                'alpha_seconds',
+                'dither_seconds',
+                'palette_seconds',
+                'total_seconds',
+            )
+            timing_totals = {key: 0.0 for key in timing_keys}
+            timing_samples = 0
+            slowest_file = None
+            slowest_total = 0.0
+            transparent_name_warnings: List[str] = []
+
+            def fmt_seconds(seconds: float) -> str:
+                if seconds >= 1.0:
+                    return f"{seconds:.2f}s"
+                return f"{seconds * 1000.0:.1f}ms"
+            
+            for i, filepath in enumerate(filepaths, 1):
+                # Check if cancelled
+                if progress_tab.cancelled:
+                    self.root.after(0, progress_tab.log, '\\nImport cancelled')
+                    self.root.after(0, progress_tab.complete, imported_count, failed_count)
+                    return
+                
+                file_size = 0
+                try:
+                    file_size = os.path.getsize(filepath)
+                    filename = Path(filepath).name
+                    
+                    # Update progress (must use after() to be thread-safe)
+                    self.root.after(0, progress_tab.update_progress,
+                                  bytes_processed, total_bytes, filename, i, len(filepaths))
+                    self.root.after(0, progress_tab.log, f'Processing: {filename}')
+                    
+                    # Process image
+                    telemetry = {}
+                    result = fcwadtool.process_image(
+                        filepath,
+                        dithering_mode,
+                        0,
+                        0,
+                        (0, 0, 0),
+                        telemetry=telemetry,
+                        palette_mode=palette_mode,
+                        custom_palette=custom_palette,
+                        include_fullbrights=include_fullbrights,
+                        custom_color_range=custom_color_range,
+                    )
+
+                    if telemetry:
+                        for key in timing_keys:
+                            timing_totals[key] += float(telemetry.get(key, 0.0) or 0.0)
+                        timing_samples += 1
+
+                        total_seconds = float(telemetry.get('total_seconds', 0.0) or 0.0)
+                        if total_seconds > slowest_total:
+                            slowest_total = total_seconds
+                            slowest_file = filename
+
+                        self.root.after(
+                            0,
+                            progress_tab.log,
+                            (
+                                f"  Timing: open={fmt_seconds(float(telemetry.get('open_seconds', 0.0) or 0.0))}, "
+                                f"decode={fmt_seconds(float(telemetry.get('decode_seconds', 0.0) or 0.0))}, "
+                                f"alpha/rgb={fmt_seconds(float(telemetry.get('alpha_seconds', 0.0) or 0.0))}, "
+                                f"dither={fmt_seconds(float(telemetry.get('dither_seconds', 0.0) or 0.0))}, "
+                                f"palette={fmt_seconds(float(telemetry.get('palette_seconds', 0.0) or 0.0))}, "
+                                f"total={fmt_seconds(total_seconds)}"
+                            )
+                        )
+                    
+                    if result:
+                        name, width, height, data = result
+                        
+                        # Create TextureData object
+                        texture = TextureData(name, width, height, data, fcwadtool.QUAKE_PALETTE)
+                        
+                        # Add to WAD (handles duplicate naming automatically)
+                        wad.add_texture(texture)
+                        imported_count += 1
+
+                        if telemetry.get('has_transparency'):
+                            transparent_pixels = int(telemetry.get('transparent_pixel_count', 0) or 0)
+                            self.root.after(
+                                0,
+                                progress_tab.log,
+                                (
+                                    f"  Info: Mapped {transparent_pixels} transparent pixel(s) "
+                                    f"to palette index {fcwadtool.TRANSPARENT_PALETTE_INDEX}."
+                                ),
+                            )
+
+                            if not self._is_transparent_texture_name(texture.name):
+                                transparent_name_warnings.append(texture.name)
+                        
+                        self.root.after(0, progress_tab.log,
+                                      f'  ✓ Success: {name} ({width}x{height})')
+                    else:
+                        failed_count += 1
+                        self.root.after(0, progress_tab.log,
+                                      '  ✗ Failed: Could not process image')
+                    
+                    # Update bytes processed
+                    bytes_processed += file_size
+                    
+                except Exception as e:
+                    failed_count += 1
+                    self.root.after(0, progress_tab.log,
+                                  f'  ✗ Error: {str(e)}')
+                    # Still count the bytes even if it failed
+                    try:
+                        bytes_processed += file_size
+                    except Exception:
+                        pass
+
+            total_wall_time = time.perf_counter() - import_start
+            if timing_samples > 0:
+                avg_timings = {key: timing_totals[key] / timing_samples for key in timing_keys}
+                total_stage_seconds = timing_totals['total_seconds'] if timing_totals['total_seconds'] > 0 else 1.0
+
+                self.root.after(0, progress_tab.log, '')
+                self.root.after(0, progress_tab.log, 'Import timing summary:')
+                self.root.after(
+                    0,
+                    progress_tab.log,
+                    (
+                        f"  Avg/file: open={fmt_seconds(avg_timings['open_seconds'])}, "
+                        f"decode={fmt_seconds(avg_timings['decode_seconds'])}, "
+                        f"alpha/rgb={fmt_seconds(avg_timings['alpha_seconds'])}, "
+                        f"dither={fmt_seconds(avg_timings['dither_seconds'])}, "
+                        f"palette={fmt_seconds(avg_timings['palette_seconds'])}, "
+                        f"total={fmt_seconds(avg_timings['total_seconds'])}"
+                    )
+                )
+                self.root.after(
+                    0,
+                    progress_tab.log,
+                    (
+                        '  Stage share: '
+                        f"open={timing_totals['open_seconds'] / total_stage_seconds * 100.0:.1f}%, "
+                        f"decode={timing_totals['decode_seconds'] / total_stage_seconds * 100.0:.1f}%, "
+                        f"alpha/rgb={timing_totals['alpha_seconds'] / total_stage_seconds * 100.0:.1f}%, "
+                        f"dither={timing_totals['dither_seconds'] / total_stage_seconds * 100.0:.1f}%, "
+                        f"palette={timing_totals['palette_seconds'] / total_stage_seconds * 100.0:.1f}%"
+                    )
+                )
+                self.root.after(
+                    0,
+                    progress_tab.log,
+                    f'  Total import wall time: {fmt_seconds(total_wall_time)} for {timing_samples} file(s)'
+                )
+                if slowest_file:
+                    self.root.after(
+                        0,
+                        progress_tab.log,
+                        f'  Slowest file: {slowest_file} ({fmt_seconds(slowest_total)})'
+                    )
+            
+            # Final update
+            self.root.after(0, progress_tab.update_progress,
+                          total_bytes, total_bytes, None, len(filepaths), len(filepaths))
+            self.root.after(0, progress_tab.complete, imported_count, failed_count)
+            
+            # Refresh the WAD view
+            def refresh_wad():
+                widget = self.notebook.nametowidget(tab_id)
+                if isinstance(widget, WADViewerTab):
+                    widget.refresh()
+                self.update_tab_title(tab_id)
+                
+                if imported_count > 0:
+                    if imported_count == 1:
+                        self.set_status('Imported 1 image')
+                    else:
+                        self.set_status(f'Imported {imported_count} images')
+            
+            self.root.after(0, refresh_wad)
+
+            if transparent_name_warnings:
+                warning_names = sorted(set(transparent_name_warnings), key=str.lower)
+                self.root.after(0, self._show_transparency_name_warning, warning_names)
+        
+        # Start the worker thread
+        thread = threading.Thread(target=import_worker, daemon=True)
+        thread.start()
+
+    def on_external_file_drop(self, event):
+        """Handle image files dropped from a file manager onto the editor window."""
+        tab_id = self._get_active_wad_tab_id(show_message=False)
+        if not tab_id:
+            messagebox.showinfo('Info', 'Select a WAD tab first, then drop image files to import.')
+            return 'break'
+
+        dropped_paths = self._parse_dropped_paths(getattr(event, 'data', ''))
+        importable_paths, ignored_paths = self._filter_import_image_paths(dropped_paths)
+
+        if not importable_paths:
+            messagebox.showinfo(
+                'No Supported Images',
+                'Dropped items did not include supported image files.\n\n'
+                'Supported types: PNG, JPG, BMP, TGA, TIFF.'
+            )
+            return 'break'
+
+        self._start_image_import(tab_id, importable_paths, 'File Manager Drag-and-Drop', ignored_paths)
+        return 'break'
+
+    def file_import_images(self):
+        """Import images directly as textures."""
+        tab_id = self._get_active_wad_tab_id(show_message=True)
+        if not tab_id:
+            return
+
+        # Open file dialog for multiple image selection
+        filepaths = filedialog.askopenfilenames(
+            title='Import Image(s)',
+            filetypes=SUPPORTED_IMPORT_IMAGE_FILETYPES,
+            initialdir=self.get_dialog_initial_dir(),
+        )
+
+        if not filepaths:
+            return
+
+        importable_paths, ignored_paths = self._filter_import_image_paths(list(filepaths))
+        if not importable_paths:
+            messagebox.showinfo(
+                'No Supported Images',
+                'Selected files did not include supported image files.\n\n'
+                'Supported types: PNG, JPG, BMP, TGA, TIFF.'
+            )
+            return
+
+        self._start_image_import(tab_id, importable_paths, 'File Dialog', ignored_paths)
+
     def load_options(self) -> Dict:
         """Load persisted editor options from disk."""
         loaded_data = {}
@@ -2049,6 +2446,21 @@ class WADEditor:
             allow_empty=True,
         )
 
+        use_custom_color_range_raw = data.get(
+            'use_custom_color_range',
+            DEFAULT_EDITOR_OPTIONS['use_custom_color_range']
+        )
+        if isinstance(use_custom_color_range_raw, str):
+            use_custom_color_range = (
+                use_custom_color_range_raw.strip().lower() in {'1', 'true', 'yes', 'on'}
+            )
+        else:
+            use_custom_color_range = bool(use_custom_color_range_raw)
+
+        custom_color_range = data.get('custom_color_range', DEFAULT_EDITOR_OPTIONS['custom_color_range'])
+        if not isinstance(custom_color_range, str):
+            custom_color_range = DEFAULT_EDITOR_OPTIONS['custom_color_range']
+
         last_folder = data.get('last_folder', DEFAULT_EDITOR_OPTIONS['last_folder'])
         if not isinstance(last_folder, str):
             last_folder = DEFAULT_EDITOR_OPTIONS['last_folder']
@@ -2068,6 +2480,8 @@ class WADEditor:
             'custom_palette_file': custom_palette_file,
             'custom_palette_include_fullbrights': custom_palette_include_fullbrights,
             'custom_palette_data': custom_palette_data,
+            'use_custom_color_range': use_custom_color_range,
+            'custom_color_range': custom_color_range,
             'last_folder': last_folder,
             'recent_files': recent_files,
         }
@@ -2148,16 +2562,40 @@ class WADEditor:
             return value.strip().lower() in {'1', 'true', 'yes', 'on'}
         return bool(value)
 
-    def get_import_palette_settings(self) -> Tuple[str, Optional[List[int]], bool]:
+    def get_use_custom_color_range(self) -> bool:
+        """Return whether the custom palette color range restriction is enabled."""
+        value = self.options.get(
+            'use_custom_color_range',
+            DEFAULT_EDITOR_OPTIONS['use_custom_color_range'],
+        )
+        if isinstance(value, str):
+            return value.strip().lower() in {'1', 'true', 'yes', 'on'}
+        return bool(value)
+
+    def get_custom_color_range(self) -> str:
+        """Get the configured custom palette color range spec (raw text)."""
+        value = self.options.get('custom_color_range', DEFAULT_EDITOR_OPTIONS['custom_color_range'])
+        if not isinstance(value, str):
+            return DEFAULT_EDITOR_OPTIONS['custom_color_range']
+        return value
+
+    def get_import_custom_color_range(self) -> str:
+        """Return the active color range spec, or '' when the feature is disabled."""
+        if not self.get_use_custom_color_range():
+            return ''
+        return self.get_custom_color_range().strip()
+
+    def get_import_palette_settings(self) -> Tuple[str, Optional[List[int]], bool, str]:
         """Resolve palette settings used by import, reimport, and resize flows."""
         palette_mode = self.get_import_palette_mode()
         include_fullbrights = self.get_custom_palette_include_fullbrights()
+        custom_color_range = self.get_import_custom_color_range()
         custom_palette = None
 
         if palette_mode == fcwadtool.PALETTE_MODE_CUSTOM:
             custom_palette = self._normalize_palette_values(self.custom_palette)
 
-        return palette_mode, custom_palette, include_fullbrights
+        return palette_mode, custom_palette, include_fullbrights, custom_color_range
 
     def get_import_dithering_mode(self) -> int:
         """Get the configured dithering mode index for image import paths."""
@@ -2177,13 +2615,22 @@ class WADEditor:
             PALETTE_MODE_TO_LABEL[DEFAULT_EDITOR_OPTIONS['palette_mode']]
         )
 
-    def _palette_mode_runtime_label(self, palette_mode: str, include_fullbrights: bool = False) -> str:
-        """Get palette label with runtime fullbright behavior when using custom palettes."""
+    def _palette_mode_runtime_label(
+        self,
+        palette_mode: str,
+        include_fullbrights: bool = False,
+        custom_color_range: str = '',
+    ) -> str:
+        """Get palette label with runtime fullbright/color-range behavior."""
         base_label = self._palette_mode_label(palette_mode)
         if palette_mode == fcwadtool.PALETTE_MODE_CUSTOM:
             if include_fullbrights:
-                return f"{base_label} (includes fullbrights 224-255)"
-            return f"{base_label} (filters fullbrights 224-255)"
+                base_label = f"{base_label} (includes fullbrights 224-255)"
+            else:
+                base_label = f"{base_label} (filters fullbrights 224-255)"
+
+        if custom_color_range:
+            return f"{base_label} (color range: {custom_color_range})"
         return base_label
 
     def _dithering_mode_label(self, dithering_mode: int) -> str:
@@ -2241,6 +2688,36 @@ class WADEditor:
             width=90,
         )
         palette_combo.pack(fill=X, pady=(4, 14))
+
+        color_range_frame = LabelFrame(frame, text='Custom Color Range', padx=10, pady=8)
+        color_range_frame.pack(fill=X, pady=(0, 14))
+
+        use_custom_color_range_var = BooleanVar(value=self.get_use_custom_color_range())
+        use_custom_color_range_checkbox = Checkbutton(
+            color_range_frame,
+            text='Use Custom Color Range',
+            variable=use_custom_color_range_var,
+            anchor='w',
+            justify=LEFT,
+        )
+        use_custom_color_range_checkbox.pack(anchor=W, pady=(0, 4))
+
+        custom_color_range_var = StringVar(value=self.get_custom_color_range())
+        custom_color_range_entry = Entry(color_range_frame, textvariable=custom_color_range_var)
+        custom_color_range_entry.pack(fill=X, pady=(0, 4))
+
+        Label(
+            color_range_frame,
+            text=(
+                'Restrict conversion to specific Quake palette colors. Enter comma-separated '
+                'indices and/or inclusive ranges, e.g. "1,5,25,31,7" or "224 - 239" or '
+                '"1,5,25,31,7,224 - 239".'
+            ),
+            fg='#555',
+            anchor='w',
+            justify=LEFT,
+            wraplength=900,
+        ).pack(fill=X)
 
         Label(frame, text='Dithering type', font=('Arial', 11, 'bold')).pack(anchor=W)
         dithering_var = StringVar(value=self._dithering_mode_label(self.get_import_dithering_mode()))
@@ -2329,8 +2806,17 @@ class WADEditor:
             browse_palette_button.config(state=widget_state)
             include_fullbrights_checkbox.config(state=widget_state)
 
+        def update_color_range_controls(*_args):
+            if use_custom_color_range_var.get():
+                custom_color_range_entry.config(state=NORMAL)
+            else:
+                custom_color_range_entry.config(state=DISABLED)
+
         palette_combo.bind('<<ComboboxSelected>>', update_custom_palette_controls)
         update_custom_palette_controls()
+
+        use_custom_color_range_checkbox.config(command=update_color_range_controls)
+        update_color_range_controls()
 
         button_frame = Frame(frame)
         button_frame.pack(fill=X)
@@ -2347,6 +2833,20 @@ class WADEditor:
 
             selected_custom_palette_file = custom_palette_file_var.get().strip()
             include_fullbrights = bool(include_fullbrights_var.get())
+            use_custom_color_range = bool(use_custom_color_range_var.get())
+            custom_color_range = custom_color_range_var.get().strip()
+
+            if use_custom_color_range and custom_color_range:
+                if fcwadtool.parse_custom_color_range(custom_color_range) is None:
+                    messagebox.showerror(
+                        'Invalid Color Range',
+                        (
+                            'The custom color range did not contain any valid palette indices.\n\n'
+                            'Use comma-separated indices and/or inclusive ranges, e.g. '
+                            '"1,5,25,31,7" or "224 - 239".'
+                        ),
+                    )
+                    return
 
             if selected_custom_palette_file:
                 try:
@@ -2367,6 +2867,8 @@ class WADEditor:
             self.options['custom_palette_file'] = selected_custom_palette_file
             self.options['custom_palette_include_fullbrights'] = include_fullbrights
             self.options['custom_palette_data'] = self.custom_palette[:]
+            self.options['use_custom_color_range'] = use_custom_color_range
+            self.options['custom_color_range'] = custom_color_range
             self.save_options()
             dialog.destroy()
             self.set_status('Preferences saved')
@@ -2880,253 +3382,6 @@ class WADEditor:
         Button(button_frame, text="Import Selected", command=import_selected).pack(side=LEFT, padx=5)
         Button(button_frame, text="Cancel", command=dialog.destroy).pack(side=LEFT, padx=5)
     
-    def file_import_images(self):
-        """Import images directly as textures"""
-        current_tab = self.notebook.select()
-        if not current_tab:
-            messagebox.showinfo("Info", "Please open a WAD file first")
-            return
-        
-        tab_id = str(current_tab)
-        if tab_id not in self.wad_files:
-            messagebox.showinfo("Info", "Please select a WAD file tab")
-            return
-
-        palette_mode, custom_palette, include_fullbrights = self.get_import_palette_settings()
-        dithering_mode = self.get_import_dithering_mode()
-        
-        # Open file dialog for multiple image selection
-        filepaths = filedialog.askopenfilenames(
-            title="Import Image(s)",
-            filetypes=[
-                ("Image Files", "*.png *.jpg *.jpeg *.bmp *.tga *.tif *.tiff"),
-                ("PNG Files", "*.png"),
-                ("JPEG Files", "*.jpg *.jpeg"),
-                ("BMP Files", "*.bmp"),
-                ("TGA Files", "*.tga"),
-                ("TIFF Files", "*.tif *.tiff"),
-                ("All Files", "*.*")
-            ],
-            initialdir=self.get_dialog_initial_dir(),
-        )
-        
-        if not filepaths:
-            return
-
-        self.update_last_folder(filepaths[0])
-        
-        # Create progress tab
-        progress_tab = ImportProgressTab(self.notebook, self, tab_id)
-        self.notebook.add(progress_tab, text="Import Progress")
-        self.notebook.select(progress_tab)
-        progress_tab.log(
-            f"Palette: {self._palette_mode_runtime_label(palette_mode, include_fullbrights)}"
-        )
-        if palette_mode == fcwadtool.PALETTE_MODE_CUSTOM:
-            palette_file = self.get_custom_palette_file().strip()
-            if palette_file:
-                progress_tab.log(f"Custom palette source: {palette_file}")
-        progress_tab.log(f"Dithering: {self._dithering_mode_label(dithering_mode)}")
-        progress_tab.log("")
-        
-        # Start import in background thread
-        def import_worker():
-            """Worker thread for importing images"""
-            wad = self.wad_files[tab_id]
-            total_bytes = sum(os.path.getsize(fp) for fp in filepaths)
-            bytes_processed = 0
-            imported_count = 0
-            failed_count = 0
-            import_start = time.perf_counter()
-
-            timing_keys = (
-                'open_seconds',
-                'decode_seconds',
-                'alpha_seconds',
-                'dither_seconds',
-                'palette_seconds',
-                'total_seconds',
-            )
-            timing_totals = {key: 0.0 for key in timing_keys}
-            timing_samples = 0
-            slowest_file = None
-            slowest_total = 0.0
-            transparent_name_warnings: List[str] = []
-
-            def fmt_seconds(seconds: float) -> str:
-                if seconds >= 1.0:
-                    return f"{seconds:.2f}s"
-                return f"{seconds * 1000.0:.1f}ms"
-            
-            for i, filepath in enumerate(filepaths, 1):
-                # Check if cancelled
-                if progress_tab.cancelled:
-                    self.root.after(0, progress_tab.log, "\\nImport cancelled")
-                    self.root.after(0, progress_tab.complete, imported_count, failed_count)
-                    return
-                
-                file_size = 0
-                try:
-                    file_size = os.path.getsize(filepath)
-                    filename = Path(filepath).name
-                    
-                    # Update progress (must use after() to be thread-safe)
-                    self.root.after(0, progress_tab.update_progress, 
-                                  bytes_processed, total_bytes, filename, i, len(filepaths))
-                    self.root.after(0, progress_tab.log, f"Processing: {filename}")
-                    
-                    # Process image
-                    telemetry = {}
-                    result = fcwadtool.process_image(
-                        filepath,
-                        dithering_mode,
-                        0,
-                        0,
-                        (0, 0, 0),
-                        telemetry=telemetry,
-                        palette_mode=palette_mode,
-                        custom_palette=custom_palette,
-                        include_fullbrights=include_fullbrights,
-                    )
-
-                    if telemetry:
-                        for key in timing_keys:
-                            timing_totals[key] += float(telemetry.get(key, 0.0) or 0.0)
-                        timing_samples += 1
-
-                        total_seconds = float(telemetry.get('total_seconds', 0.0) or 0.0)
-                        if total_seconds > slowest_total:
-                            slowest_total = total_seconds
-                            slowest_file = filename
-
-                        self.root.after(
-                            0,
-                            progress_tab.log,
-                            (
-                                f"  Timing: open={fmt_seconds(float(telemetry.get('open_seconds', 0.0) or 0.0))}, "
-                                f"decode={fmt_seconds(float(telemetry.get('decode_seconds', 0.0) or 0.0))}, "
-                                f"alpha/rgb={fmt_seconds(float(telemetry.get('alpha_seconds', 0.0) or 0.0))}, "
-                                f"dither={fmt_seconds(float(telemetry.get('dither_seconds', 0.0) or 0.0))}, "
-                                f"palette={fmt_seconds(float(telemetry.get('palette_seconds', 0.0) or 0.0))}, "
-                                f"total={fmt_seconds(total_seconds)}"
-                            )
-                        )
-                    
-                    if result:
-                        name, width, height, data = result
-                        
-                        # Create TextureData object
-                        texture = TextureData(name, width, height, data, fcwadtool.QUAKE_PALETTE)
-                        
-                        # Add to WAD (handles duplicate naming automatically)
-                        wad.add_texture(texture)
-                        imported_count += 1
-
-                        if telemetry.get('has_transparency'):
-                            transparent_pixels = int(telemetry.get('transparent_pixel_count', 0) or 0)
-                            self.root.after(
-                                0,
-                                progress_tab.log,
-                                (
-                                    f"  Info: Mapped {transparent_pixels} transparent pixel(s) "
-                                    f"to palette index {fcwadtool.TRANSPARENT_PALETTE_INDEX}."
-                                ),
-                            )
-
-                            if not self._is_transparent_texture_name(texture.name):
-                                transparent_name_warnings.append(texture.name)
-                        
-                        self.root.after(0, progress_tab.log, 
-                                      f"  ✓ Success: {name} ({width}x{height})")
-                    else:
-                        failed_count += 1
-                        self.root.after(0, progress_tab.log, 
-                                      f"  ✗ Failed: Could not process image")
-                    
-                    # Update bytes processed
-                    bytes_processed += file_size
-                    
-                except Exception as e:
-                    failed_count += 1
-                    self.root.after(0, progress_tab.log, 
-                                  f"  ✗ Error: {str(e)}")
-                    # Still count the bytes even if it failed
-                    try:
-                        bytes_processed += file_size
-                    except:
-                        pass
-
-            total_wall_time = time.perf_counter() - import_start
-            if timing_samples > 0:
-                avg_timings = {key: timing_totals[key] / timing_samples for key in timing_keys}
-                total_stage_seconds = timing_totals['total_seconds'] if timing_totals['total_seconds'] > 0 else 1.0
-
-                self.root.after(0, progress_tab.log, "")
-                self.root.after(0, progress_tab.log, "Import timing summary:")
-                self.root.after(
-                    0,
-                    progress_tab.log,
-                    (
-                        f"  Avg/file: open={fmt_seconds(avg_timings['open_seconds'])}, "
-                        f"decode={fmt_seconds(avg_timings['decode_seconds'])}, "
-                        f"alpha/rgb={fmt_seconds(avg_timings['alpha_seconds'])}, "
-                        f"dither={fmt_seconds(avg_timings['dither_seconds'])}, "
-                        f"palette={fmt_seconds(avg_timings['palette_seconds'])}, "
-                        f"total={fmt_seconds(avg_timings['total_seconds'])}"
-                    )
-                )
-                self.root.after(
-                    0,
-                    progress_tab.log,
-                    (
-                        "  Stage share: "
-                        f"open={timing_totals['open_seconds'] / total_stage_seconds * 100.0:.1f}%, "
-                        f"decode={timing_totals['decode_seconds'] / total_stage_seconds * 100.0:.1f}%, "
-                        f"alpha/rgb={timing_totals['alpha_seconds'] / total_stage_seconds * 100.0:.1f}%, "
-                        f"dither={timing_totals['dither_seconds'] / total_stage_seconds * 100.0:.1f}%, "
-                        f"palette={timing_totals['palette_seconds'] / total_stage_seconds * 100.0:.1f}%"
-                    )
-                )
-                self.root.after(
-                    0,
-                    progress_tab.log,
-                    f"  Total import wall time: {fmt_seconds(total_wall_time)} for {timing_samples} file(s)"
-                )
-                if slowest_file:
-                    self.root.after(
-                        0,
-                        progress_tab.log,
-                        f"  Slowest file: {slowest_file} ({fmt_seconds(slowest_total)})"
-                    )
-            
-            # Final update
-            self.root.after(0, progress_tab.update_progress, 
-                          total_bytes, total_bytes, None, len(filepaths), len(filepaths))
-            self.root.after(0, progress_tab.complete, imported_count, failed_count)
-            
-            # Refresh the WAD view
-            def refresh_wad():
-                widget = self.notebook.nametowidget(tab_id)
-                if isinstance(widget, WADViewerTab):
-                    widget.refresh()
-                self.update_tab_title(tab_id)
-                
-                if imported_count > 0:
-                    if imported_count == 1:
-                        self.set_status(f"Imported 1 image")
-                    else:
-                        self.set_status(f"Imported {imported_count} images")
-            
-            self.root.after(0, refresh_wad)
-
-            if transparent_name_warnings:
-                warning_names = sorted(set(transparent_name_warnings), key=str.lower)
-                self.root.after(0, self._show_transparency_name_warning, warning_names)
-        
-        # Start the worker thread
-        thread = threading.Thread(target=import_worker, daemon=True)
-        thread.start()
-    
     def file_export(self):
         """Export current WAD file in specified format"""
         current_tab = self.notebook.select()
@@ -3631,7 +3886,7 @@ class WADEditor:
             primary_texture = selected_textures[0]
             selected_count = len(selected_textures)
 
-            palette_mode, custom_palette, include_fullbrights = self.get_import_palette_settings()
+            palette_mode, custom_palette, include_fullbrights, custom_color_range = self.get_import_palette_settings()
             dithering_mode = self.get_import_dithering_mode()
             
             # Create resize dialog
@@ -3670,6 +3925,7 @@ class WADEditor:
                         palette_mode,
                         custom_palette=custom_palette,
                         include_fullbrights=include_fullbrights,
+                        custom_color_range=custom_color_range,
                     )
                     dithering_index = fcwadtool.resolve_dithering_index(dithering_mode)
 
@@ -3768,14 +4024,14 @@ class WADEditor:
                         self.set_status(
                             (
                                 f"Resized {primary_texture.name} to {new_width}x{new_height} "
-                                f"({self._palette_mode_runtime_label(palette_mode, include_fullbrights)})"
+                                f"({self._palette_mode_runtime_label(palette_mode, include_fullbrights, custom_color_range)})"
                             )
                         )
                     else:
                         self.set_status(
                             (
                                 f"Resized {resized_count} texture(s) to {new_width}x{new_height} "
-                                f"({self._palette_mode_runtime_label(palette_mode, include_fullbrights)})"
+                                f"({self._palette_mode_runtime_label(palette_mode, include_fullbrights, custom_color_range)})"
                             )
                         )
 
@@ -3804,7 +4060,7 @@ class WADEditor:
                 messagebox.showinfo("Info", "No texture selected")
                 return
 
-            palette_mode, custom_palette, include_fullbrights = self.get_import_palette_settings()
+            palette_mode, custom_palette, include_fullbrights, custom_color_range = self.get_import_palette_settings()
             dithering_mode = self.get_import_dithering_mode()
             
             filepath = filedialog.askopenfilename(
@@ -3831,6 +4087,7 @@ class WADEditor:
                         palette_mode=palette_mode,
                         custom_palette=custom_palette,
                         include_fullbrights=include_fullbrights,
+                        custom_color_range=custom_color_range,
                     )
                     
                     if result:
@@ -3854,7 +4111,7 @@ class WADEditor:
                         self.set_status(
                             (
                                 f"Reimported {texture.name} from {filepath} "
-                                f"({self._palette_mode_runtime_label(palette_mode, include_fullbrights)}, "
+                                f"({self._palette_mode_runtime_label(palette_mode, include_fullbrights, custom_color_range)}, "
                                 f"{self._dithering_mode_label(dithering_mode)})"
                             )
                         )
@@ -4364,7 +4621,10 @@ class WADEditor:
 
 def main():
     """Main entry point"""
-    root = Tk()
+    if TkinterDnD is not None:
+        root = TkinterDnD.Tk()
+    else:
+        root = Tk()
     app = WADEditor(root)
     root.mainloop()
 
